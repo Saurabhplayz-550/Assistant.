@@ -1,0 +1,85 @@
+name: Build APK from zip
+
+# Put the project .zip (for example OpenPhoneUse-android10-miui.zip) in the root of this repository, then run
+# Actions › Build APK from zip › Run workflow. It unzips the project on the runner, builds a debug APK (signed with the
+# debug key, so it installs without any keystore) and publishes it as a release with a direct .apk download.
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_name:
+        description: Zip file name in the repo root (leave empty to use the first .zip found)
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Unzip the project
+        env:
+          ZIP_NAME: ${{ inputs.zip_name }}
+        run: |
+          if [ -n "$ZIP_NAME" ]; then zip="$ZIP_NAME"; else zip="$(find . -maxdepth 2 -name '*.zip' -not -path './.git/*' | head -n 1)"; fi
+          if [ -z "$zip" ] || [ ! -f "$zip" ]; then
+            echo "::error::No .zip file found in the repository. Upload the project zip to the repo root first."
+            exit 1
+          fi
+          echo "Using $zip"
+          mkdir -p "$RUNNER_TEMP/src"
+          unzip -q "$zip" -d "$RUNNER_TEMP/src"
+          # The project folder is the one that holds gradlew (the zip may add one wrapper folder).
+          gradlew="$(find "$RUNNER_TEMP/src" -maxdepth 3 -name gradlew | head -n 1)"
+          if [ -z "$gradlew" ]; then
+            echo "::error::No gradlew found inside the zip."
+            exit 1
+          fi
+          project="$(dirname "$gradlew")"
+          chmod +x "$project/gradlew"
+          echo "PROJECT_DIR=$project" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0.6.5.0.6.5.0
+
+      # compileSdk 37 may be newer than the SDK on the runner; accepted licenses let Gradle download what it needs.
+      - name: Accept Android SDK licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - name: Build the debug APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: ./gradlew assembleDebug --console=plain
+
+      - name: Collect the APK
+        run: |
+          apk="$(find "$PROJECT_DIR/app/build/outputs/apk/debug" -name '*.apk' | head -n 1)"
+          test -n "$apk"
+          mkdir -p out
+          cp "$apk" out/OpenPhoneUse-debug.apk
+          ls -la out
+
+      - name: Upload as a workflow artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: OpenPhoneUse-debug-apk
+          path: out/OpenPhoneUse-debug.apk
+
+      - name: Publish a release with the APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="apk-build-${{ github.run_number }}"
+          gh release create "$tag" out/OpenPhoneUse-debug.apk \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "APK build ${{ github.run_number }}" \
+            --notes "Debug APK built from the uploaded zip." \
+            --prerelease
